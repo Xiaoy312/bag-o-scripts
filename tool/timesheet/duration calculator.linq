@@ -31,16 +31,23 @@
 public partial class TimesheetScript
 {
 	public static async Task Main() =>
-		//TimesheetParsingTests();
-		//TimesheetProcessingTests();
-		//await ApiEndpointTest();
+	//TimesheetParsingTests();
+	//TimesheetProcessingTests();
+	//await ApiEndpointTest();
 
-		//await ProcessTimesheet($@"D:\documents\timesheets\20241014");
-		//await ProcessTimesheet($@"D:\documents\timesheets\{DateHelper.ThisMonday.AddDays(-7):yyyyMMdd}");
-		//await ProcessTimesheet($@"D:\documents\timesheets\{DateHelper.ThisMonday.AddDays(+0):yyyyMMdd}");
-		await ProcessTimesheet($@"D:\documents\timesheets\{(DateTime.Today == DateHelper.ThisMonday ? DateHelper.LastMonday : DateHelper.ThisMonday):yyyyMMdd}");
+	//await ProcessTimesheet($@"D:\documents\timesheets\20241014");
+	await ProcessTimesheet($@"D:\documents\timesheets\{DateHelper.ThisMonday.AddDays(-14):yyyyMMdd}");
+	//await ProcessTimesheet($@"D:\documents\timesheets\{DateHelper.ThisMonday.AddDays(-7):yyyyMMdd}");
+	//await ProcessTimesheet($@"D:\documents\timesheets\{DateHelper.ThisMonday.AddDays(+0):yyyyMMdd}");
+	//await ProcessTimesheet($@"D:\documents\timesheets\{(DateTime.Today.DayOfWeek is DayOfWeek.Monday ? DateHelper.LastMonday : DateHelper.ThisMonday):yyyyMMdd}");
 
-	//GenerateMonthlySummary(DateHelper.LastMonth.Year, DateHelper.LastMonth.Month, [@"D:\documents\timesheets\", $@"D:\documents\timesheets\time-archives\{DateHelper.LastMonth.Year}"]);
+	//GenerateMonthlySummary(DateHelper.LastMonth.Year, (int?)11 ?? DateHelper.LastMonth.Month, [@"D:\documents\timesheets\", $@"D:\documents\timesheets\time-archives\{DateHelper.LastMonth.Year}"]);
+	//GenerateMonthlySummary(DateHelper.LastMonth.Year, (int?)12 ?? DateHelper.LastMonth.Month, [@"D:\documents\timesheets\", $@"D:\documents\timesheets\time-archives\{DateHelper.LastMonth.Year}"]);
+	//GenerateAggregatedSummary([
+	//	@"D:\documents\timesheets\20251124",
+	//	@"D:\documents\timesheets\20251201",
+	//	@"D:\documents\timesheets\20251208",
+	//], x => true);
 }
 /* todo:
  * [x] !!! force github item syntax, "unoplatform/uno#123: description..."
@@ -56,6 +63,8 @@ public partial class TimesheetScript
  * [ ] document timesheet syntax
  * [x] BambooHR integration
  * [ ] managing existing BambooHR entries (batch delete from specific day/week, compare+update)
+ * [ ] category aliases are not aggregated together in summary (tlk#0 & toolkit#0)
+ * [ ] define custom mapping for special categories like: discord and qa
  */
 
 public partial class TimesheetScript // new
@@ -175,6 +184,11 @@ public partial class TimesheetScript // new
 			.MapBambooProjects(config.BambooMappings, bambooProjects);
 		report.DumpFullSummary();
 
+		if (bambooProjects is null or { Length: 0})
+		{
+			Util.WithStyle("unable to upload timesheet, because we failed to read bamboo projects. (Ctrl+Shift+F5 to rerun)", "color: red").Dump();
+		}
+		
 		Util.VerticalRun(
 			Util.HorizontalRun(true, report.Items
 				.Select(x => x.Date)
@@ -201,7 +215,7 @@ public partial class TimesheetScript // new
 							Hours: x.Duration.TotalHours,
 							ProjectId: x.BambooSource?.Project.Id,
 							TaskId: x.BambooSource?.Task.Id,
-							Note: FormatNote(x)
+							Note: Util.Try(() => FormatNote(x), e => x.Dump() as object as string ?? throw e.Dump())
 						))
 						.ToArray();
 
@@ -220,8 +234,8 @@ public partial class TimesheetScript // new
 			// and, it demands the part before `:` should contain none of "@#%" unless it is a github hotlink
 			var line1 = item.EventSource?.Type switch
 			{
-				EventSource.EventSourceType.Github => $"{item.EventSource}: {(item.EventSource?.Source == item.Category ? item.Text.Substring(item.Category.Length + 1).Trim() : item.Text)}",
-				EventSource.EventSourceType.Discord => $"discord: {(item.EventSource?.Source == item.Category ? item.Text.Substring(item.Category.Length + 1).Trim() : item.Text)}",
+				EventSource.EventSourceType.Github => $"{item.EventSource}: {(item.Category != item.Text && item.EventSource?.Source == item.Category ? item.Text.Substring(item.Category.Length + 1).Trim() : item.Text)}",
+				EventSource.EventSourceType.Discord => $"discord: {(item.Category != item.Text && item.EventSource?.Source == item.Category ? item.Text.Substring(item.Category.Length + 1).Trim() : item.Text)}",
 				_ when item.Category.Contains("@#%") =>
 					$"no-github-item: {item.Text}",
 				_ => item.Text,
@@ -247,10 +261,13 @@ public partial class TimesheetScript // new
 		var w0 = new DateTime(year, month, 1).FindMonday().ToString("yyyyMMdd");
 		var files = lookupDirectories
 			.SelectMany(Directory.GetFiles)
-			.Select(x => new { Name = Path.GetFileName(x), FullName = x })
 			// other than first week whose monday is in last month, the rest should be in this month
-			.Where(x => x.Name == w0 || x.Name.StartsWith($"{year:D4}{month:D2}"));
-
+			.Where(x => Path.GetFileName(x) == w0 || Path.GetFileName(x).StartsWith($"{year:D4}{month:D2}"));
+		
+		GenerateAggregatedSummary(files, x => x.Date.Year == year && x.Date.Month == month);
+	}
+	private static void GenerateAggregatedSummary(IEnumerable<string> files, Predicate<Timesheet.Timeline> filter)
+	{
 		var services = BuildServiceProvider();
 		var config = services.GetRequiredService<ScriptConfig>();
 
@@ -258,10 +275,10 @@ public partial class TimesheetScript // new
 		var sheets = new List<Timesheet>();
 		foreach (var item in files)
 		{
-			Util.Metatext($"loading timesheet: {item.FullName}").Dump();
-			sheets.Add(Timesheet.Load(item.FullName).ResolveRelativePointers());
+			Util.Metatext($"loading timesheet: {item}").Dump();
+			sheets.Add(Timesheet.Load(item).ResolveRelativePointers());
 		}
-		var report = TimeReport.GenerateFromMany(x => x.Date.Year == year && x.Date.Month == month, sheets);
+		var report = TimeReport.GenerateFromMany(filter, sheets);
 
 		report.DumpBasicSummary();
 		report.DumpFullSummary();
@@ -1284,6 +1301,7 @@ public static class HttpClientExtensions
 		//response.EnsureSuccessStatusCode();
 		if (!response.IsSuccessStatusCode)
 		{
+			await response.Content.ReadAsStringAsync().Dump();
 			throw new HttpResponseException2(
 				response.StatusCode,
 				$"Response status code does not indicate success: {(int)response.StatusCode} ({response.ReasonPhrase}).");
